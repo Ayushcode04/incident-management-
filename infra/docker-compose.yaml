@@ -1,0 +1,58 @@
+version: '3.8'
+
+services:
+  mongodb:
+    image: mongo:7.0
+    container_name: incident-mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    environment:
+      MONGO_INITDB_DATABASE: incident_management
+    networks:
+      - incident-network
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: incident-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - MONGODB_URI=mongodb://mongodb:27017
+      - MONGODB_DB_NAME=incident_management
+      - CHROMA_PERSIST_DIR=/app/chroma_db
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - KB_PATH=/app/kb
+      - ENV=development
+    volumes:
+      - ../kb:/app/kb:ro
+      - chroma_data:/app/chroma_db
+    depends_on:
+      - mongodb
+    networks:
+      - incident-network
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: incident-frontend
+    ports:
+      - "3000:80"
+    environment:
+      - VITE_API_URL=http://localhost:8000/api/v1
+    depends_on:
+      - backend
+    networks:
+      - incident-network
+
+volumes:
+  mongodb_data:
+  chroma_data:
+
+networks:
+  incident-network:
+    driver: bridge

@@ -1,0 +1,148 @@
+name: CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE_NAME: ${{ github.repository }}/incident-backend
+  FRONTEND_IMAGE_NAME: ${{ github.repository }}/incident-frontend
+
+jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        working-directory: ./backend
+        run: |
+          pip install -r requirements.txt
+      
+      - name: Run linter
+        working-directory: ./backend
+        run: |
+          ruff check app/
+      
+      - name: Run tests
+        working-directory: ./backend
+        env:
+          OPENAI_API_KEY: test-key
+          MONGODB_URI: mongodb://localhost:27017
+        run: |
+          pytest tests/ -v
+
+  build-and-push:
+    needs: test-backend
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Extract metadata for backend
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}
+          tags: |
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+      
+      - name: Extract metadata for frontend
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}
+          tags: |
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+      
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+
+  deploy-to-aks:
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Azure Login
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+      
+      - name: Set AKS context
+        uses: azure/aks-set-context@v3
+        with:
+          resource-group: ${{ secrets.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ secrets.AKS_CLUSTER_NAME }}
+      
+      - name: Create namespace if not exists
+        run: |
+          kubectl create namespace incident-management --dry-run=client -o yaml | kubectl apply -f -
+      
+      - name: Create/Update secrets
+        run: |
+          kubectl create secret generic incident-secrets \
+            --from-literal=OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }} \
+            --namespace=incident-management \
+            --dry-run=client -o yaml | kubectl apply -f -
+      
+      - name: Deploy to AKS
+        run: |
+          kubectl apply -f infra/k8s/namespace.yaml
+          kubectl apply -f infra/k8s/configmap.yaml
+          kubectl apply -f infra/k8s/mongodb-deployment.yaml
+          kubectl apply -f infra/k8s/mongodb-service.yaml
+          kubectl apply -f infra/k8s/chroma-deployment.yaml
+          kubectl apply -f infra/k8s/chroma-service.yaml
+          kubectl apply -f infra/k8s/backend-deployment.yaml
+          kubectl apply -f infra/k8s/backend-service.yaml
+          kubectl apply -f infra/k8s/backend-hpa.yaml
+          kubectl apply -f infra/k8s/frontend-deployment.yaml
+          kubectl apply -f infra/k8s/frontend-service.yaml
+          kubectl apply -f infra/k8s/ingress.yaml
+      
+      - name: Restart deployments to pick up new images
+        run: |
+          kubectl rollout restart deployment/backend -n incident-management
+          kubectl rollout restart deployment/frontend -n incident-management
+      
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/backend -n incident-management --timeout=5m
+          kubectl rollout status deployment/frontend -n incident-management --timeout=5m
